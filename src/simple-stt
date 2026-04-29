@@ -1,0 +1,684 @@
+#!/usr/bin/env bash
+
+set -uo pipefail
+
+PLATFORM=$(uname -s)
+SCRIPT_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
+
+if [[ "$PLATFORM" == "Linux" ]]; then
+  export DISPLAY="${DISPLAY:-:0}"
+  export XAUTHORITY="${XAUTHORITY:-$HOME/.Xauthority}"
+fi
+
+CONFIG_DIR="$HOME/.config/simple-stt"
+CONFIG_FILE="$CONFIG_DIR/config"
+
+if [[ -f "$CONFIG_FILE" ]]; then
+  # shellcheck disable=SC1090
+  source "$CONFIG_FILE"
+fi
+
+PROMPT_FILE="${SIMPLE_STT_PROMPT_FILE:-$CONFIG_DIR/prompt.txt}"
+TRANSCRIPTS_DIR="${SIMPLE_STT_OUTPUT_DIR:-$HOME/Transcripts}"
+STATE_DIR="${XDG_RUNTIME_DIR:-/tmp}/simple-stt"
+PID_FILE="$STATE_DIR/recording.pid"
+META_FILE="$STATE_DIR/recording.meta"
+STOP_PID_FILE="$STATE_DIR/stop-window.pid"
+
+mkdir -p "$CONFIG_DIR" "$TRANSCRIPTS_DIR" "$STATE_DIR"
+
+say() {
+  if command -v notify-send &>/dev/null; then
+    notify-send "$1" "$2" -t "${3:-3000}" || true
+  else
+    printf '%s: %s\n' "$1" "$2" >&2
+  fi
+}
+
+clip_text() {
+  printf '%s' "$1" | xclip -selection clipboard
+}
+
+usage() {
+  cat <<'EOF'
+simple-stt
+
+Usage:
+  simple-stt                Toggle recording on/off
+  simple-stt --start        Start recording
+  simple-stt --stop         Stop recording and transcribe
+  simple-stt --status       Show whether recording is active
+  simple-stt --setup          Interactive TUI setup wizard
+  simple-stt --setup-shortcut [BINDING]
+                              Register keyboard shortcut (uses xbindkeys when available)
+
+Environment:
+  SIMPLE_STT_COMMAND        Custom command that prints transcript to stdout
+  SIMPLE_STT_OUTPUT_DIR     Transcript directory (default: ~/Transcripts)
+  SIMPLE_STT_BITRATE        Opus bitrate (default: 24k)
+  SIMPLE_STT_SOURCE         PulseAudio/PipeWire source name (default: system default)
+  SIMPLE_STT_OPENAI_MODEL   OpenAI transcription model (default: whisper-1)
+  SIMPLE_STT_API_BASE       API base URL (default: https://api.openai.com/v1)
+  OPENAI_API_KEY            Enables API fallback
+  SIMPLE_STT_BACKEND        Preferred backend: faster-whisper, whisper, openai
+  SIMPLE_STT_FASTER_MODEL   faster-whisper model (default: base)
+  SIMPLE_STT_FASTER_DEVICE  faster-whisper device: cpu, cuda (default: cpu)
+  SIMPLE_STT_FASTER_COMPUTE faster-whisper compute type: int8, float16 (default: int8)
+  SIMPLE_STT_PROMPT_FILE    Prompt file path (default: ~/.config/simple-stt/prompt.txt)
+  SIMPLE_STT_PROMPT         Fallback prompt if prompt file does not exist
+EOF
+}
+
+require_cmd() {
+  command -v "$1" &>/dev/null || {
+    say "simple-stt" "Missing required command: $1" 6000
+    exit 1
+  }
+}
+
+is_recording() {
+  [[ -f "$PID_FILE" ]] || return 1
+  local pid
+  pid=$(<"$PID_FILE")
+  [[ -n "$pid" ]] || return 1
+  kill -0 "$pid" 2>/dev/null
+}
+
+cleanup_state() {
+  rm -f "$PID_FILE" "$META_FILE"
+}
+
+stop_window_cleanup() {
+  if [[ -f "$STOP_PID_FILE" ]]; then
+    local stop_pid
+    stop_pid=$(<"$STOP_PID_FILE")
+    if [[ -n "$stop_pid" ]]; then
+      kill "$stop_pid" 2>/dev/null || true
+    fi
+    rm -f "$STOP_PID_FILE"
+  fi
+}
+
+default_source() {
+  if [[ -n "${SIMPLE_STT_SOURCE:-}" ]]; then
+    printf '%s\n' "$SIMPLE_STT_SOURCE"
+    return 0
+  fi
+
+  local src=""
+  src=$(pactl get-default-source 2>/dev/null || true)
+  if [[ -z "$src" ]]; then
+    src=$(pactl info 2>/dev/null | python3 -c 'import sys
+for line in sys.stdin:
+    if line.startswith("Default Source:"):
+        print(line.split(":",1)[1].strip())
+        break' || true)
+  fi
+  printf '%s\n' "${src:-default}"
+}
+
+transcription_prompt() {
+  if [[ -f "$PROMPT_FILE" ]]; then
+    python3 - "$PROMPT_FILE" <<'PY'
+from pathlib import Path
+import sys
+
+print(Path(sys.argv[1]).read_text(errors="ignore").strip(), end="")
+PY
+    return 0
+  fi
+
+  printf '%s' "${SIMPLE_STT_PROMPT:-}"
+}
+
+transcribe_with_custom() {
+  local input="$1" output="$2"
+  [[ -n "${SIMPLE_STT_COMMAND:-}" ]] || return 1
+
+  SIMPLE_STT_PROMPT="$(transcription_prompt)" SIMPLE_STT_PROMPT_FILE="$PROMPT_FILE" SIMPLE_STT_INPUT="$input" SIMPLE_STT_OUTPUT="$output" bash -lc "$SIMPLE_STT_COMMAND"
+}
+
+transcribe_with_whisper_cli() {
+  local input="$1" output="$2"
+  command -v whisper &>/dev/null || return 1
+
+  local tmpdir prompt
+  tmpdir=$(mktemp -d)
+  trap 'rm -rf "$tmpdir"' RETURN
+  prompt="$(transcription_prompt)"
+  local prompt_args=()
+  [[ -n "$prompt" ]] && prompt_args=(--initial_prompt "$prompt")
+  whisper "$input" --model "${SIMPLE_STT_WHISPER_MODEL:-base}" --task transcribe --language "${SIMPLE_STT_LANGUAGE:-en}" --fp16 False "${prompt_args[@]}" --output_format txt --output_dir "$tmpdir" >/dev/null 2>&1 || return 1
+
+  local produced
+  produced=$(python3 - "$tmpdir" "$input" <<'PY'
+from pathlib import Path
+import sys
+tmpdir = Path(sys.argv[1])
+stem = Path(sys.argv[2]).stem
+candidate = tmpdir / f"{stem}.txt"
+if candidate.exists():
+    print(candidate)
+    raise SystemExit(0)
+matches = sorted(tmpdir.glob('*.txt'))
+if matches:
+    print(matches[0])
+PY
+)
+  [[ -n "$produced" && -f "$produced" ]] || return 1
+  cat "$produced" | tee "$output"
+}
+
+transcribe_with_openai() {
+  local input="$1" output="$2"
+  [[ -n "${OPENAI_API_KEY:-}" ]] || return 1
+
+  SIMPLE_STT_PROMPT="$(transcription_prompt)" python3 - "$input" "$output" <<'PY'
+import os
+import sys
+from pathlib import Path
+
+import requests
+
+input_path = Path(sys.argv[1])
+output_path = Path(sys.argv[2])
+model = os.environ.get("SIMPLE_STT_OPENAI_MODEL", "whisper-1")
+base_url = os.environ.get("SIMPLE_STT_API_BASE", "https://api.openai.com/v1")
+api_key = os.environ.get("SIMPLE_STT_API_KEY") or os.environ.get("OPENAI_API_KEY")
+
+data = {"model": model, "response_format": "text"}
+prompt = os.environ.get("SIMPLE_STT_PROMPT")
+if prompt:
+    data["prompt"] = prompt
+
+with input_path.open("rb") as f:
+    response = requests.post(
+        f"{base_url}/audio/transcriptions",
+        headers={"Authorization": f"Bearer {api_key}"},
+        data=data,
+        files={"file": (input_path.name, f, "audio/ogg")},
+        timeout=600,
+    )
+
+response.raise_for_status()
+text = response.text.strip()
+output_path.write_text(text + ("\n" if text else ""))
+sys.stdout.write(text)
+PY
+}
+
+transcribe_with_faster_whisper() {
+  local input="$1" output="$2"
+
+  SIMPLE_STT_PROMPT="$(transcription_prompt)" python3 - "$input" "$output" <<'PY'
+import os
+import sys
+from pathlib import Path
+
+input_path = Path(sys.argv[1])
+output_path = Path(sys.argv[2])
+
+model = os.environ.get("SIMPLE_STT_FASTER_MODEL", "base")
+device = os.environ.get("SIMPLE_STT_FASTER_DEVICE", "cpu")
+compute = os.environ.get("SIMPLE_STT_FASTER_COMPUTE", "int8")
+language = os.environ.get("SIMPLE_STT_LANGUAGE", "en")
+
+from faster_whisper import WhisperModel
+
+whisper = WhisperModel(model, device=device, compute_type=compute)
+segments, info = whisper.transcribe(
+    str(input_path),
+    language=language,
+    condition_on_previous_text=False,
+    initial_prompt=os.environ.get("SIMPLE_STT_PROMPT"),
+)
+text = " ".join([segment.text.strip() for segment in segments]).strip()
+
+output_path.write_text(text + ("\n" if text else ""))
+  sys.stdout.write(text)
+PY
+}
+
+prepare_transcription_input() {
+  local input="$1" prepared="$2"
+  command -v ffmpeg &>/dev/null || return 1
+
+  ffmpeg -hide_banner -loglevel error -y \
+    -i "$input" \
+    -af "apad=pad_dur=0.8" \
+    -ac 1 -ar 16000 -c:a pcm_s16le \
+    "$prepared" >/dev/null 2>&1
+}
+
+transcribe_audio() {
+  local input="$1" output="$2"
+  local text="" prepared_input="" backend_input="$input"
+
+  if text=$(transcribe_with_custom "$input" "$output" 2>"$STATE_DIR/transcribe.err"); then
+    printf '%s' "$text" > "$output"
+    return 0
+  fi
+
+  prepared_input=$(mktemp --suffix=.wav 2>/dev/null || true)
+  if [[ -n "$prepared_input" ]] && prepare_transcription_input "$input" "$prepared_input"; then
+    backend_input="$prepared_input"
+  else
+    [[ -n "$prepared_input" ]] && rm -f "$prepared_input"
+    prepared_input=""
+  fi
+
+  case "${SIMPLE_STT_BACKEND:-}" in
+    faster-whisper)
+      if text=$(transcribe_with_faster_whisper "$backend_input" "$output" 2>"$STATE_DIR/transcribe.err"); then
+        printf '%s\n' "$text" > "$output"
+        [[ -n "$prepared_input" ]] && rm -f "$prepared_input"
+        return 0
+      fi
+      ;;
+    whisper)
+      if text=$(transcribe_with_whisper_cli "$backend_input" "$output" 2>"$STATE_DIR/transcribe.err"); then
+        [[ -n "$prepared_input" ]] && rm -f "$prepared_input"
+        return 0
+      fi
+      ;;
+    openai)
+      if text=$(transcribe_with_openai "$backend_input" "$output" 2>"$STATE_DIR/transcribe.err"); then
+        printf '%s\n' "$text" > "$output"
+        [[ -n "$prepared_input" ]] && rm -f "$prepared_input"
+        return 0
+      fi
+      ;;
+    *)
+      if text=$(transcribe_with_whisper_cli "$backend_input" "$output" 2>"$STATE_DIR/transcribe.err"); then
+        [[ -n "$prepared_input" ]] && rm -f "$prepared_input"
+        return 0
+      fi
+      if text=$(transcribe_with_faster_whisper "$backend_input" "$output" 2>"$STATE_DIR/transcribe.err"); then
+        printf '%s\n' "$text" > "$output"
+        [[ -n "$prepared_input" ]] && rm -f "$prepared_input"
+        return 0
+      fi
+      if text=$(transcribe_with_openai "$backend_input" "$output" 2>"$STATE_DIR/transcribe.err"); then
+        printf '%s\n' "$text" > "$output"
+        [[ -n "$prepared_input" ]] && rm -f "$prepared_input"
+        return 0
+      fi
+      ;;
+  esac
+
+  [[ -n "$prepared_input" ]] && rm -f "$prepared_input"
+
+  return 1
+}
+
+start_stop_window() {
+  if [[ -x "$SCRIPT_DIR/simple-stt-stop" ]]; then
+    "$SCRIPT_DIR/simple-stt-stop" </dev/null >/dev/null 2>&1 &
+    echo "$!" > "$STOP_PID_FILE"
+  fi
+}
+
+start_recording() {
+  require_cmd ffmpeg
+  require_cmd pactl
+  require_cmd xclip
+  require_cmd python3
+
+  if is_recording; then
+    say "simple-stt" "Recording already active" 3000
+    return 0
+  fi
+
+  local ts source out bitrate
+  ts=$(date +%Y-%m-%d_%H-%M-%S)
+  source=$(default_source)
+  out="$TRANSCRIPTS_DIR/${ts}.opus"
+  bitrate="${SIMPLE_STT_BITRATE:-24k}"
+
+  ffmpeg -hide_banner -loglevel error -y \
+    -f pulse -i "$source" \
+    -ac 1 -ar 16000 \
+    -c:a libopus -b:a "$bitrate" -vbr on -compression_level 10 -application voip -frame_duration 60 \
+    "$out" </dev/null >/dev/null 2>&1 &
+
+  local pid=$!
+  sleep 1
+  if ! kill -0 "$pid" 2>/dev/null; then
+    wait "$pid" 2>/dev/null || true
+    say "simple-stt" "Recording failed to start for source: $source" 7000
+    return 1
+  fi
+
+  printf '%s\n%s\n' "$ts" "$out" > "$META_FILE"
+  printf '%s\n' "$pid" > "$PID_FILE"
+  start_stop_window
+  say "simple-stt" "Recording audio… press Ctrl+Shift+Alt+3 again to stop" 5000
+}
+
+finish_ffmpeg() {
+  local pid="$1"
+  kill -INT "$pid" 2>/dev/null || true
+  local _
+  for _ in $(seq 1 15); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      sleep 0.5
+      return 0
+    fi
+    sleep 0.3
+  done
+  kill -TERM "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  sleep 0.5
+}
+
+stop_recording() {
+  require_cmd xclip
+  require_cmd python3
+
+  if ! is_recording; then
+    cleanup_state
+    stop_window_cleanup
+    say "simple-stt" "No active recording" 3000
+    return 1
+  fi
+
+  local pid ts audio txt transcript
+  pid=$(<"$PID_FILE")
+  mapfile -t meta < "$META_FILE"
+  ts="${meta[0]:-$(date +%Y-%m-%d_%H-%M-%S)}"
+  audio="${meta[1]:-$TRANSCRIPTS_DIR/${ts}.opus}"
+  txt="${audio%.opus}.txt"
+
+  stop_window_cleanup
+  finish_ffmpeg "$pid"
+  cleanup_state
+
+  if [[ ! -s "$audio" ]]; then
+    say "simple-stt" "Recording file was not created" 7000
+    return 1
+  fi
+
+  say "simple-stt" "Transcribing audio…" 15000
+  if ! transcribe_audio "$audio" "$txt"; then
+    local err="No STT backend succeeded"
+    if [[ -f "$STATE_DIR/transcribe.err" ]]; then
+      err=$(python3 - "$STATE_DIR/transcribe.err" <<'PY'
+from pathlib import Path
+import sys
+text = Path(sys.argv[1]).read_text(errors='ignore').strip()
+print(text.splitlines()[-1] if text else 'No STT backend succeeded')
+PY
+)
+    fi
+    say "simple-stt" "Transcription failed — $err" 8000
+    return 1
+  fi
+
+  transcript=$(python3 - "$txt" <<'PY'
+from pathlib import Path
+import sys
+print(Path(sys.argv[1]).read_text(errors='ignore').strip())
+PY
+)
+
+  clip_text "$transcript"
+  say "simple-stt" "Transcript copied — $(basename "$txt")" 6000
+}
+
+toggle_recording() {
+  if is_recording; then
+    stop_recording
+  else
+    start_recording
+  fi
+}
+
+do_setup() {
+  if [[ -x "$SCRIPT_DIR/simple-stt-setup" ]]; then
+    "$SCRIPT_DIR/simple-stt-setup"
+  elif command -v simple-stt-setup &>/dev/null; then
+    simple-stt-setup
+  else
+    say "simple-stt" "simple-stt-setup not found in PATH or script directory" 6000
+    exit 1
+  fi
+}
+
+do_setup_shortcut() {
+  local binding="${1:-<Primary><Shift><Alt>3}"
+  local command_path
+  command_path=$(readlink -f "$0" 2>/dev/null || printf '%s\n' "/usr/local/bin/simple-stt")
+
+  # Prefer xbindkeys when available (works reliably on Pop!_OS and X11)
+  if command -v xbindkeys &>/dev/null; then
+    do_setup_xbindkeys "$binding" "$command_path"
+    return $?
+  fi
+
+  # Fallback to GNOME custom keybindings
+  do_setup_gnome_keybinding "$binding" "$command_path"
+}
+
+do_setup_xbindkeys() {
+  local binding="$1"
+  local command_path="$2"
+  local xbindrc="$HOME/.xbindkeysrc"
+
+  # Convert GTK-style binding to xbindkeys format
+  local xb_binding="$binding"
+  xb_binding="${xb_binding//<Primary>/Control}"
+  xb_binding="${xb_binding//<Shift>/Shift}"
+  xb_binding="${xb_binding//<Alt>/Alt}"
+  xb_binding="${xb_binding//<Super>/Mod4}"
+  xb_binding="${xb_binding//>/}"
+  xb_binding="${xb_binding//</}"
+  xb_binding="${xb_binding// /}"
+
+  echo "Registering xbindkeys shortcut: ${xb_binding}"
+
+  # Remove existing simple-stt block
+  if [[ -f "$xbindrc" ]]; then
+    python3 - "$xbindrc" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+if not path.exists():
+    raise SystemExit(0)
+
+lines = path.read_text().splitlines()
+out = []
+skip = False
+for line in lines:
+    if line.strip() == "# simple-stt":
+        skip = True
+        continue
+    if skip:
+        # skip until blank line or new section
+        if line.strip() == "":
+            skip = False
+        continue
+    out.append(line)
+path.write_text("\n".join(out).rstrip() + "\n")
+PY
+  fi
+
+  # Append new binding
+  cat >> "$xbindrc" <<EOF
+
+# simple-stt
+"${command_path}"
+  ${xb_binding}
+EOF
+
+  # Reload xbindkeys
+  if pgrep -x xbindkeys &>/dev/null; then
+    killall xbindkeys 2>/dev/null || true
+  fi
+  xbindkeys -f "$xbindrc"
+
+  echo ""
+  echo "Done. Binding: ${xb_binding} → ${command_path}"
+  echo "Config: ${xbindrc}"
+}
+
+do_setup_gnome_keybinding() {
+  require_cmd gsettings
+
+  local binding="$1"
+  local command_path="$2"
+  local schema="org.gnome.settings-daemon.plugins.media-keys"
+  local base_path="/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings"
+
+  echo "Registering GNOME shortcut: ${binding}"
+
+  local existing target_slot=""
+  existing=$(gsettings get "$schema" custom-keybindings)
+
+  # Handle empty array (@as []) by filtering only valid dconf paths
+  local cleaned
+  cleaned=$(printf '%s' "$existing" | tr -d "[]'" | python3 -c 'import sys
+text = sys.stdin.read()
+for item in text.split(","):
+    item = item.strip()
+    if item.startswith("/org/"):
+        print(item)')
+
+  # Scan existing entries: find Simple STT and check for binding conflicts
+  while IFS= read -r entry; do
+    [[ -z "$entry" ]] && continue
+    [[ "$entry" == */ ]] || entry="${entry}/"
+    local entry_name entry_binding
+    entry_name=$(gsettings get "${schema}.custom-keybinding:${entry}" name 2>/dev/null || true)
+    entry_name=$(printf '%s' "$entry_name" | tr -d "'")
+    entry_binding=$(gsettings get "${schema}.custom-keybinding:${entry}" binding 2>/dev/null || true)
+    entry_binding=$(printf '%s' "$entry_binding" | tr -d "'")
+
+    if [[ "$entry_name" == "Simple STT" ]]; then
+      target_slot="$entry"
+    elif [[ "$entry_binding" == "$binding" && -z "$target_slot" ]]; then
+      echo "WARNING: '$binding' is already used by '${entry_name}'." >&2
+      echo "It will be overwritten." >&2
+      echo ""
+      target_slot="$entry"
+    fi
+  done <<< "$cleaned"
+
+  if [[ -n "$target_slot" ]]; then
+    gsettings set "${schema}.custom-keybinding:${target_slot}" name "Simple STT"
+    gsettings set "${schema}.custom-keybinding:${target_slot}" command "$command_path"
+    gsettings set "${schema}.custom-keybinding:${target_slot}" binding "$binding"
+  else
+    local slot_name="simple-stt"
+    local slot_path="${base_path}/${slot_name}/"
+    local updated=()
+    while IFS= read -r entry; do
+      [[ -n "$entry" ]] || continue
+      # Strip trailing slash for consistent comparison
+      local e
+      e="${entry%/}"
+      # Skip existing simple-stt entries to avoid duplicates in the list
+      [[ "$e" == *"/simple-stt" ]] && continue
+      updated+=("'${entry}'")
+    done <<< "$cleaned"
+    updated+=("'${slot_path}'")
+    local new_list
+    new_list="[$(IFS=,; echo "${updated[*]:-}")]"
+    gsettings set "$schema" custom-keybindings "$new_list"
+    gsettings set "${schema}.custom-keybinding:${slot_path}" name "Simple STT"
+    gsettings set "${schema}.custom-keybinding:${slot_path}" command "$command_path"
+    gsettings set "${schema}.custom-keybinding:${slot_path}" binding "$binding"
+  fi
+
+  # Verify
+  local verify_binding verify_name verify_cmd
+  if [[ -n "$target_slot" ]]; then
+    verify_binding=$(gsettings get "${schema}.custom-keybinding:${target_slot}" binding 2>/dev/null || true)
+    verify_name=$(gsettings get "${schema}.custom-keybinding:${target_slot}" name 2>/dev/null || true)
+    verify_cmd=$(gsettings get "${schema}.custom-keybinding:${target_slot}" command 2>/dev/null || true)
+  else
+    verify_binding=$(gsettings get "${schema}.custom-keybinding:${slot_path}" binding 2>/dev/null || true)
+    verify_name=$(gsettings get "${schema}.custom-keybinding:${slot_path}" name 2>/dev/null || true)
+    verify_cmd=$(gsettings get "${schema}.custom-keybinding:${slot_path}" command 2>/dev/null || true)
+  fi
+  verify_binding=$(printf '%s' "$verify_binding" | tr -d "'")
+  verify_name=$(printf '%s' "$verify_name" | tr -d "'")
+  verify_cmd=$(printf '%s' "$verify_cmd" | tr -d "'")
+  if [[ "$verify_binding" != "$binding" || "$verify_name" != "Simple STT" ]]; then
+    echo "ERROR: Shortcut verification failed." >&2
+    return 1
+  fi
+
+  echo ""
+  echo "Done. Binding: ${binding}"
+  echo "  Name:    ${verify_name}"
+  echo "  Command: ${verify_cmd}"
+  echo ""
+  echo "Custom keybindings list:"
+  gsettings get "$schema" custom-keybindings
+  echo ""
+  echo "If the shortcut doesn't work immediately, restart GNOME Shell:"
+  echo "  Alt+F2 → type 'r' → Enter"
+  echo "  (or run: killall -3 gnome-shell)"
+}
+
+do_debug_shortcut() {
+  local schema="org.gnome.settings-daemon.plugins.media-keys"
+  local slot_path="/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/simple-stt/"
+
+  echo "=== Desktop Environment ==="
+  echo "XDG_CURRENT_DESKTOP: ${XDG_CURRENT_DESKTOP:-(not set)}"
+  echo ""
+
+  echo "=== Custom Keybindings List ==="
+  gsettings get "$schema" custom-keybindings 2>/dev/null || echo "(failed to read)"
+  echo ""
+
+  echo "=== Simple STT Entry ==="
+  for key in name command binding; do
+    local val
+    val=$(gsettings get "${schema}.custom-keybinding:${slot_path}" "$key" 2>/dev/null || true)
+    echo "  ${key}: ${val:-(not set / no entry)}"
+  done
+  echo ""
+
+  echo "=== Command path check ==="
+  local cmd_path
+  cmd_path=$(readlink -f "$0" 2>/dev/null || printf '%s\n' "/usr/local/bin/simple-stt")
+  echo "  Configured: ${cmd_path}"
+  if [[ -x "$cmd_path" ]]; then
+    echo "  Exists: yes"
+  else
+    echo "  Exists: NO — this path is not executable"
+  fi
+  echo ""
+
+  echo "=== Installed simple-stt in PATH ==="
+  command -v simple-stt &>/dev/null && echo "  Found: $(command -v simple-stt)" || echo "  Not found in PATH"
+  echo ""
+}
+
+status() {
+  if is_recording; then
+    local meta
+    meta=$(tr '\n' ' ' < "$META_FILE" 2>/dev/null || true)
+    printf 'recording %s\n' "$meta"
+  else
+    echo "idle"
+  fi
+}
+
+case "${1:-}" in
+  --help|-h) usage ;;
+  --start) start_recording ;;
+  --stop) stop_recording ;;
+  --toggle|'') toggle_recording ;;
+  --status) status ;;
+  --setup) do_setup ;;
+  --setup-shortcut) do_setup_shortcut "${2:-}" ;;
+  --debug-shortcut) do_debug_shortcut ;;
+  *)
+    usage
+    exit 1
+    ;;
+esac

@@ -1,0 +1,16 @@
+Package: simple-stt
+Version: 1.0.0
+Architecture: all
+Maintainer: Kerry Ritter <kerry@example.com>
+Depends: ffmpeg, xclip, python3, libnotify-bin
+Recommends: pulseaudio-utils, python3-tk
+Description: Global hotkey audio recorder with speech-to-text transcription
+ Trigger a system-wide recording flow via Ctrl+Shift+Alt+3 to:
+  - record microphone/system source audio to a tiny Opus file
+  - transcribe the recording with a configured speech-to-text backend
+  - save both .opus and .txt files to ~/Transcripts
+  - copy the transcript straight to the clipboard
+ .
+ Run `simple-stt --setup` after install for the interactive configuration
+ wizard, or `simple-stt --setup-shortcut` to register the GNOME keyboard
+ shortcut directly.

@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+import subprocess
+import sys
+import tkinter as tk
+
+
+def stop_recording(root):
+    subprocess.Popen(["simple-stt", "--stop"])
+    root.destroy()
+
+
+def main():
+    root = tk.Tk()
+    root.overrideredirect(True)
+    root.wm_attributes("-topmost", True)
+
+    width, height = 300, 96
+    screen_w = root.winfo_screenwidth()
+    root.geometry(f"{width}x{height}+{screen_w - width - 20}+20")
+    root.configure(bg="#181825")
+
+    canvas = tk.Canvas(root, bg="#181825", highlightthickness=0)
+    canvas.place(x=0, y=0, relwidth=1, relheight=1)
+    canvas.create_rectangle(1, 1, width - 2, height - 2, outline="#89b4fa", width=2)
+
+    tk.Label(
+        root,
+        text="🎙️  Recording Audio",
+        bg="#181825",
+        fg="#89b4fa",
+        font=("Helvetica", 14, "bold"),
+    ).pack(pady=(14, 8))
+
+    tk.Button(
+        root,
+        text="⏹  Stop + Transcribe",
+        bg="#1e3a5f",
+        fg="#89b4fa",
+        activebackground="#89b4fa",
+        activeforeground="#11111b",
+        relief="flat",
+        padx=14,
+        pady=7,
+        font=("Helvetica", 12),
+        cursor="hand2",
+        command=lambda: stop_recording(root),
+    ).pack(padx=18, pady=(0, 14), fill="x")
+
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        print(f"simple-stt-stop failed: {exc}", file=sys.stderr)
+        sys.exit(1)

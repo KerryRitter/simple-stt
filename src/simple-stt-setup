@@ -1,0 +1,483 @@
+#!/usr/bin/env python3
+"""Interactive TUI setup for simple-stt."""
+
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+CONFIG_DIR = Path.home() / ".config" / "simple-stt"
+CONFIG_FILE = CONFIG_DIR / "config"
+PROMPT_FILE = CONFIG_DIR / "prompt.txt"
+
+# ANSI colors
+BOLD = "\033[1m"
+DIM = "\033[2m"
+GREEN = "\033[32m"
+YELLOW = "\033[33m"
+RED = "\033[31m"
+BLUE = "\033[34m"
+CYAN = "\033[36m"
+RESET = "\033[0m"
+
+
+def clear():
+    sys.stdout.write("\033[2J\033[H")
+    sys.stdout.flush()
+
+
+def print_line(char="─", width=60):
+    print(char * width)
+
+
+def header(title):
+    clear()
+    print()
+    print(f"{BOLD}{BLUE}  simple-stt setup{RESET}")
+    print(f"{DIM}  {title}{RESET}")
+    print_line()
+    print()
+
+
+def ok(text):
+    print(f"{GREEN}✓{RESET} {text}")
+
+
+def warn(text):
+    print(f"{YELLOW}⚠{RESET} {text}")
+
+
+def error(text):
+    print(f"{RED}✗{RESET} {text}")
+
+
+def prompt(text, default=""):
+    if default:
+        full = f"{text} [{default}]: "
+    else:
+        full = f"{text}: "
+    return input(full).strip() or default
+
+
+def confirm(text, default=True):
+    default_str = "Y/n" if default else "y/N"
+    while True:
+        r = input(f"{text} [{default_str}]: ").strip().lower()
+        if not r:
+            return default
+        if r in ("y", "yes"):
+            return True
+        if r in ("n", "no"):
+            return False
+
+
+def wait(text="Press Enter to continue..."):
+    input(f"\n{DIM}{text}{RESET}")
+
+
+def check_dependencies():
+    deps = [
+        ("ffmpeg", "required"),
+        ("pactl", "required"),
+        ("xclip", "required"),
+        ("python3", "required"),
+        ("notify-send", "required"),
+        ("whisper", "optional (local STT)"),
+    ]
+
+    # Check faster-whisper separately since it's a Python module
+    try:
+        subprocess.run(
+            [sys.executable, "-c", "import faster_whisper"],
+            check=True,
+            capture_output=True,
+        )
+        ok("faster-whisper found")
+    except subprocess.CalledProcessError:
+        warn("faster-whisper not found — optional local STT backend")
+
+    missing_required = []
+    missing_optional = []
+
+    for cmd, kind in deps:
+        if shutil.which(cmd):
+            ok(f"{cmd} found")
+        else:
+            error(f"{cmd} not found — {kind}")
+            if kind.startswith("required"):
+                missing_required.append(cmd)
+            else:
+                missing_optional.append(cmd)
+
+    # Check python3-requests without importing it
+    try:
+        subprocess.run(
+            [sys.executable, "-c", "import requests"],
+            check=True,
+            capture_output=True,
+        )
+        ok("python3-requests found")
+    except subprocess.CalledProcessError:
+        error("python3-requests not found — required for OpenAI/Cloudflare backend")
+        missing_required.append("python3-requests")
+
+    print()
+    if missing_required:
+        warn("Some required dependencies are missing.")
+        print("Install them, for example:")
+        print(f"  sudo apt install {' '.join(m for m in missing_required if m != 'python3-requests')}")
+        if "python3-requests" in missing_required:
+            print("  sudo apt install python3-requests   (or: pip3 install requests)")
+        print()
+        if not confirm("Continue anyway?", default=False):
+            sys.exit(1)
+    else:
+        ok("All required dependencies are present.")
+        if missing_optional:
+            warn(f"Optional missing: {', '.join(missing_optional)}")
+    print()
+
+
+def choose_backend():
+    print(f"{BOLD}Choose your transcription backend:{RESET}\n")
+    print("  1) OpenAI API or Cloudflare AI Gateway (cloud)")
+    print("  2) faster-whisper (local, faster)")
+    print("  3) Local OpenAI Whisper CLI (offline)")
+    print("  4) Custom command (bring your own transcriber)")
+    print()
+
+    choice = ""
+    while choice not in ("1", "2", "3", "4"):
+        choice = prompt("Backend", "1")
+    print()
+    return choice
+
+
+def configure_openai():
+    print(f"{BOLD}OpenAI / Cloudflare AI Gateway configuration{RESET}\n")
+
+    base = prompt("API base URL", "https://api.openai.com/v1")
+    key = prompt("API key (sk-... or cf-...)")
+    model = prompt("Model", "whisper-1")
+
+    cfg = {
+        "SIMPLE_STT_BACKEND": "openai",
+        "SIMPLE_STT_API_BASE": base,
+        "SIMPLE_STT_API_KEY": key,
+        "SIMPLE_STT_OPENAI_MODEL": model,
+    }
+
+    if "cloudflare" in base.lower() or "gateway.ai.cloudflare" in base:
+        print(f"\n{CYAN}ℹ{RESET} Detected Cloudflare AI Gateway URL.")
+    else:
+        print(f"\n{CYAN}ℹ{RESET} Using direct OpenAI API.")
+        print(f"   To switch to Cloudflare AI Gateway later, set:")
+        print(f'   SIMPLE_STT_API_BASE="https://gateway.ai.cloudflare.com/v1/.../openai"')
+
+    return cfg
+
+
+def install_faster_whisper():
+    print()
+    print("Installing faster-whisper via pip...")
+    try:
+        subprocess.run(
+            [sys.executable, "-m", "pip", "install", "--user", "faster-whisper"],
+            check=True,
+        )
+        ok("faster-whisper installed")
+    except subprocess.CalledProcessError:
+        error("pip install failed. Try manually:")
+        print(f"  {sys.executable} -m pip install faster-whisper")
+        sys.exit(1)
+
+
+def configure_faster_whisper():
+    print(f"{BOLD}faster-whisper configuration{RESET}\n")
+
+    # Check / install
+    try:
+        subprocess.run(
+            [sys.executable, "-c", "import faster_whisper"],
+            check=True,
+            capture_output=True,
+        )
+        ok("faster-whisper is already installed")
+    except subprocess.CalledProcessError:
+        warn("faster-whisper is not installed")
+        if confirm("Install faster-whisper now?"):
+            install_faster_whisper()
+        else:
+            print("Aborting — faster-whisper is required for this backend.")
+            sys.exit(1)
+
+    print()
+    model = prompt("Model", "base")
+    device = prompt("Device", "cpu")
+    compute = prompt("Compute type", "int8")
+    lang = prompt("Language code", "en")
+
+    cfg = {
+        "SIMPLE_STT_BACKEND": "faster-whisper",
+        "SIMPLE_STT_FASTER_MODEL": model,
+        "SIMPLE_STT_FASTER_DEVICE": device,
+        "SIMPLE_STT_FASTER_COMPUTE": compute,
+        "SIMPLE_STT_LANGUAGE": lang,
+    }
+
+    # Optionally download model now
+    print()
+    if confirm("Download the model now? (avoids delay on first transcription)", default=True):
+        print()
+        print("Downloading model — this may take a minute...")
+        try:
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    f"from faster_whisper import WhisperModel; WhisperModel('{model}', device='{device}', compute_type='{compute}')",
+                ],
+                check=True,
+            )
+            ok("Model downloaded")
+        except subprocess.CalledProcessError as e:
+            warn(f"Model download failed: {e}")
+            print("It will be downloaded automatically on first use.")
+
+    return cfg
+
+
+def configure_whisper():
+    print(f"{BOLD}Local Whisper CLI configuration{RESET}\n")
+
+    model = prompt("Whisper model", "base")
+    lang = prompt("Language code", "en")
+
+    return {
+        "SIMPLE_STT_BACKEND": "whisper",
+        "SIMPLE_STT_WHISPER_MODEL": model,
+        "SIMPLE_STT_LANGUAGE": lang,
+    }
+
+
+def configure_custom():
+    print(f"{BOLD}Custom command configuration{RESET}\n")
+    print("Your command should print the transcript to stdout.")
+    print("Environment variables available:")
+    print("  SIMPLE_STT_INPUT  — path to the recorded .opus file")
+    print("  SIMPLE_STT_OUTPUT — target .txt path")
+    print()
+
+    cmd = prompt("Command")
+    return {"SIMPLE_STT_COMMAND": cmd}
+
+
+def configure_general():
+    print(f"{BOLD}General settings{RESET}\n")
+
+    out_dir = prompt("Output directory", str(Path.home() / "Transcripts"))
+    bitrate = prompt("Opus bitrate", "24k")
+
+    print()
+    print("Leave blank to use the system default audio source.")
+    source = prompt("PulseAudio/PipeWire source name")
+
+    cfg = {
+        "SIMPLE_STT_OUTPUT_DIR": out_dir,
+        "SIMPLE_STT_BITRATE": bitrate,
+    }
+    if source:
+        cfg["SIMPLE_STT_SOURCE"] = source
+
+    return cfg
+
+
+def setup_shortcut():
+    print(f"{BOLD}Keyboard shortcut{RESET}\n")
+
+    uses_xbindkeys = shutil.which("xbindkeys") is not None
+    if uses_xbindkeys:
+        print("xbindkeys detected — using it for reliable shortcut handling.")
+    elif shutil.which("gsettings"):
+        print("simple-stt can register a GNOME keyboard shortcut.")
+    else:
+        warn("Neither xbindkeys nor gsettings found — skipping shortcut setup.")
+        return False
+
+    if not confirm("Set up a keyboard shortcut now?"):
+        return False
+
+    bindings = {
+        "1": ("<Primary><Shift><Alt>3", "Ctrl+Shift+Alt+3"),
+        "2": ("<Primary><Shift><Alt>R", "Ctrl+Shift+Alt+R"),
+        "3": ("<Primary><Shift><Alt>space", "Ctrl+Shift+Alt+Space"),
+        "4": ("<Super><Shift>R", "Super+Shift+R"),
+    }
+
+    print("Choose a shortcut:")
+    for key, (_, label) in bindings.items():
+        print(f"  {key}) {label}")
+    print("  5) Custom (type an accelerator like <Primary><Shift>F12)")
+    print()
+
+    choice = ""
+    while choice not in ("1", "2", "3", "4", "5"):
+        choice = prompt("Shortcut", "1")
+
+    if choice in bindings:
+        binding = bindings[choice][0]
+    else:
+        print()
+        print("Examples: <Primary><Shift>F12  |  <Super><Shift>space  |  <Primary><Alt>T")
+        binding = prompt("Custom shortcut")
+
+    if not binding:
+        warn("No shortcut entered — skipping.")
+        return False
+
+    simple_stt = shutil.which("simple-stt")
+    if not simple_stt:
+        error("simple-stt not found in PATH. Install it first.")
+        return False
+
+    try:
+        subprocess.run(
+            [simple_stt, "--setup-shortcut", binding],
+            check=True,
+        )
+        print()
+        ok("Shortcut configured.")
+        return True
+    except subprocess.CalledProcessError as e:
+        error(f"Shortcut setup failed: {e}")
+        return False
+
+
+def write_config(cfg):
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+
+    lines = ["# simple-stt configuration", "# Source this file in your shell:", f"#   source {CONFIG_FILE}", ""]
+    for key, value in cfg.items():
+        lines.append(f'export {key}="{value}"')
+    lines.append("")
+
+    CONFIG_FILE.write_text("\n".join(lines))
+    ok(f"Configuration saved to {CONFIG_FILE}")
+
+
+def write_prompt_file():
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+
+    print()
+    print(f"{BOLD}Transcription prompt{RESET}\n")
+    print("simple-stt reads its transcription prompt from:")
+    print(f"  {PROMPT_FILE}")
+    print()
+    print("You can edit that file any time to guide style, spelling, or vocabulary.")
+    print("Example: Use slash commands like /db:query")
+    print()
+
+    if PROMPT_FILE.exists():
+        ok(f"Prompt file already exists: {PROMPT_FILE}")
+        return
+
+    prompt_text = prompt("Initial prompt (leave blank to edit later)")
+    PROMPT_FILE.write_text(prompt_text + ("\n" if prompt_text else ""))
+    ok(f"Prompt file saved to {PROMPT_FILE}")
+
+
+def offer_shell_rc():
+    shell = os.environ.get("SHELL", "").split("/")[-1]
+    rc_candidates = {
+        "bash": ".bashrc",
+        "zsh": ".zshrc",
+        "fish": ".config/fish/config.fish",
+    }
+
+    rc_name = rc_candidates.get(shell, ".bashrc")
+    rc_path = Path.home() / rc_name
+
+    source_line = f"source {CONFIG_FILE}"
+
+    print()
+    print(f"{BOLD}Shell integration{RESET}\n")
+    print(f"Detected shell: {shell or 'unknown'}")
+    print()
+
+    if not rc_path.exists():
+        warn(f"{rc_path} not found — you will need to source the config manually.")
+        print(f"  {source_line}")
+        return
+
+    existing = rc_path.read_text(errors="ignore")
+    if source_line in existing:
+        ok(f"Config already sourced in {rc_path}")
+        return
+
+    if confirm(f"Add config source to {rc_path}?"):
+        with rc_path.open("a") as f:
+            f.write(f"\n# simple-stt configuration\n{source_line}\n")
+        ok(f"Added to {rc_path}")
+    else:
+        print(f"You can add it manually later:\n  {source_line}")
+
+
+def main():
+    header("Welcome")
+    print("This wizard will configure simple-stt step-by-step.")
+    print()
+    wait()
+
+    header("Dependency check")
+    check_dependencies()
+    wait()
+
+    header("Transcription backend")
+    backend = choose_backend()
+
+    if backend == "1":
+        cfg = configure_openai()
+    elif backend == "2":
+        cfg = configure_faster_whisper()
+    elif backend == "3":
+        cfg = configure_whisper()
+    else:
+        cfg = configure_custom()
+
+    wait()
+
+    header("General settings")
+    cfg.update(configure_general())
+    wait()
+
+    header("Keyboard shortcut")
+    setup_shortcut()
+    wait()
+
+    header("Save configuration")
+    write_config(cfg)
+    write_prompt_file()
+    offer_shell_rc()
+
+    print()
+    print_line()
+    print()
+    print(f"{GREEN}{BOLD}Setup complete!{RESET}")
+    print()
+    print("Start recording with:")
+    print(f"  {BOLD}simple-stt{RESET}")
+    print()
+    print("Edit your transcription prompt at:")
+    print(f"  {BOLD}{PROMPT_FILE}{RESET}")
+    print()
+    print("Or press Ctrl+Shift+Alt+3 if you configured the shortcut.")
+    print()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print(f"\n{YELLOW}Setup cancelled.{RESET}")
+        sys.exit(130)
